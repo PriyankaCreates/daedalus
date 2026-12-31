@@ -75,7 +75,3 @@ pytest                                # includes a tiny random-weight Surya run
 - CLEAR SEP benchmark event list, NASA CCMC (`data/clear_sep_events.csv`).
 - SDO frames and Surya-1.0 weights, NASA-IBM, from `nasa-surya-bench` and Hugging Face `nasa-ibm-ai4science/Surya-1.0`.
 - Icarus daily probabilities at 00:00 UT (`data/icarus_daily_00ut.csv`).
-
-## Author
-
-Priyanka Banik, Birla Institute of Technology and Science, Pilani
