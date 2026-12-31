@@ -33,6 +33,7 @@ from sklearn.preprocessing import StandardScaler
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from surya_sep.events import load_events  # noqa: E402
 
 FEATURE_SETS = {"mean": ("mean",), "top": ("top",), "all": ("mean", "max", "top")}
 PCA_SIZES = (8, 16, 32)
@@ -84,6 +85,37 @@ def evaluate(y, p, thr, years=TEST_YEARS, base_rate=None) -> dict:
             "false_share": fa / max(int(w.sum()), 1),
             "roc_auc": float(roc_auc_score(y, p)), "pr_auc": float(average_precision_score(y, p)),
             "bss": float(1 - bs / bs0), "threshold": thr}
+
+
+def storms_caught(issue_times: pd.DatetimeIndex, warned: np.ndarray, events: pd.DataFrame,
+                  first: str = "2020-01-01", last: str = "2025-01-01") -> dict:
+    """Score by storm rather than by day.
+
+    Each storm has one forecast that could have warned it: the one issued at
+    00:00 UT on the day it starts (the 24 h window that contains the onset).
+    A storm counts as caught if that forecast was a warning. The lead time is
+    the time from that issue time to the onset. Storms whose issue time fell
+    inside an earlier running storm have no forecast and are counted apart.
+    """
+    ev = events[(events.start >= first) & (events.start < last)]
+    warned_at = pd.Series(np.asarray(warned, bool), index=issue_times)
+    caught, missed, unscored, leads = 0, 0, 0, []
+    for t0 in ev.start:
+        issue = t0.floor("D")
+        if t0 == issue:  # onset exactly at 00:00 belongs to the previous window
+            issue -= pd.Timedelta(days=1)
+        if issue not in warned_at.index:
+            unscored += 1
+        elif warned_at.loc[issue]:
+            caught += 1
+            leads.append((t0 - issue) / pd.Timedelta(hours=1))
+        else:
+            missed += 1
+    n = caught + missed
+    lo, hi = wilson(caught, n)
+    return {"storms_caught": caught, "storms_scored": n, "storms_unscored": unscored,
+            "storm_share": caught / n if n else np.nan, "storm_ci_lo": lo, "storm_ci_hi": hi,
+            "median_lead_h": float(np.median(leads)) if leads else np.nan}
 
 
 # ------------------------------------------------------------------- models
@@ -195,11 +227,13 @@ def main(features: Path | None, synthetic: bool, out: Path) -> dict:
     p_stack = stack.predict_proba(np.c_[logit(p_icarus), logit(p_surya)])[:, 1]
 
     y_te = te.y24.to_numpy()
-    res = {
-        "Surya features + logistic probe": evaluate(y_te, p_surya, thr_surya, base_rate=base_rate),
-        "Icarus (GOES protons only)": evaluate(y_te, p_icarus, thr_icarus, base_rate=base_rate),
-        "Icarus + Surya": evaluate(y_te, p_stack, thr_stack, base_rate=base_rate),
-    }
+    events = load_events()
+    res = {}
+    for label, p, thr in (("Icarus alone (GOES protons only)", p_icarus, thr_icarus),
+                          ("Surya alone (SDO images)", p_surya, thr_surya),
+                          ("Icarus + Surya combined", p_stack, thr_stack)):
+        res[label] = {**evaluate(y_te, p, thr, base_rate=base_rate),
+                      **storms_caught(te.index, p >= thr, events)}
     # paired block bootstrap (by calendar month) for the PR-AUC gap
     rng = np.random.default_rng(0)
     months = te.index.to_period("M").astype(str).to_numpy()
@@ -216,16 +250,20 @@ def main(features: Path | None, synthetic: bool, out: Path) -> dict:
 
     out.mkdir(parents=True, exist_ok=True)
     table = pd.DataFrame(res).T
-    lines = ["| Model | Storm days warned | False alarms per year | Share of warnings false | ROC AUC | PR AUC | Brier skill |",
-             "|---|---|---|---|---|---|---|"]
+    lines = ["| Model | Storms caught | Median lead (h) | False alarms per year | Share of warnings false | ROC AUC | PR AUC | Brier skill |",
+             "|---|---|---|---|---|---|---|---|"]
     for k, r in table.iterrows():
-        lines.append(f"| {k} | {int(r.storm_days_warned)} of {int(r.storm_days)} "
-                     f"({r.warned_share:.0%}, {r.ci_lo:.0%}-{r.ci_hi:.0%}) | {r.false_alarms_per_year:.1f} | "
-                     f"{r.false_share:.0%} | {r.roc_auc:.2f} | {r.pr_auc:.2f} | {r.bss:.2f} |")
+        lines.append(f"| {k} | {int(r.storms_caught)} of {int(r.storms_scored)} "
+                     f"({r.storm_share:.0%}, {r.storm_ci_lo:.0%}-{r.storm_ci_hi:.0%}) | {r.median_lead_h:.1f} | "
+                     f"{r.false_alarms_per_year:.1f} | {r.false_share:.0%} | "
+                     f"{r.roc_auc:.2f} | {r.pr_auc:.2f} | {r.bss:.2f} |")
+    n_unscored = int(table.storms_unscored.iloc[0])
     tag = "synthetic (pipeline check, not a result)" if synthetic else "SDO features"
     md = [f"# Test 2020-2024, daily 00:00 UT, 24 h horizon ({tag})", "",
           f"Probe chosen by CV: features={best['features']}, PCA={best['pca']}, C={best['C']}.",
-          f"Samples missing from the feature file: {missing}.", "", *lines, "",
+          f"Samples missing from the feature file: {missing}.",
+          f"Storms starting while an earlier storm was still running (no forecast to score): {n_unscored}.",
+          "", *lines, "",
           f"PR AUC gain of Icarus + Surya over Icarus, 95% month-block bootstrap: "
           f"{gap_ci[0]:+.3f} to {gap_ci[1]:+.3f}."]
     name = "synthetic_check" if synthetic else "test_2020_2024"
