@@ -1,0 +1,14 @@
+[project]
+name = "surya-sep"
+version = "0.1.0"
+description = "Solar proton storm forecasts from the Surya heliophysics foundation model"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = ["numpy>=1.26", "pandas>=2.1", "scikit-learn>=1.4"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::FutureWarning"]
